@@ -165,6 +165,7 @@ func updatePackagesAndNames(idToName map[string]string, packages map[string]depe
 func traverseGraph(startNode string, edges map[string][]string) map[string]bool {
 	visited := make(map[string]bool)
 	queue := []string{startNode}
+	enqueued := map[string]bool{startNode: true}
 
 	// Perform BFS to mark visited nodes.
 	for len(queue) > 0 {
@@ -178,7 +179,8 @@ func traverseGraph(startNode string, edges map[string][]string) map[string]bool 
 
 		// Enqueue all adjacent nodes that haven't been visited yet
 		for _, adjacentNode := range edges[currentNode] {
-			if !visited[adjacentNode] {
+			if !visited[adjacentNode] && !enqueued[adjacentNode] {
+				enqueued[adjacentNode] = true
 				queue = append(queue, adjacentNode)
 			}
 		}

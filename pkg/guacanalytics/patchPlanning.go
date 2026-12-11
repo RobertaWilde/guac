@@ -32,8 +32,6 @@ const (
 	Artifact
 )
 
-var path []string = []string{}
-
 type BfsNode struct {
 	Expanded         bool // true once all node neighbors are added to queue
 	Parents          []string
@@ -45,10 +43,13 @@ type BfsNode struct {
 }
 
 type queueValues struct {
-	nodeMap map[string]BfsNode
-	now     *string
-	nowNode BfsNode
-	queue   []string
+	nodeMap  map[string]BfsNode
+	now      *string
+	nowNode  BfsNode
+	queue    []string
+	queued   map[string]bool
+	path     []string
+	pathSeen map[string]struct{}
 }
 
 func SearchDependentsFromStartPackage(ctx context.Context, gqlClient graphql.Client, startID string, stopID *string, maxDepth int) (map[string]BfsNode, []string, error) {
@@ -65,8 +66,10 @@ func SearchDependentsFromStartPackage(ctx context.Context, gqlClient graphql.Cli
 	}
 
 	q := queueValues{
-		queue:   make([]string, 0), // the queue of nodes in bfs
-		nodeMap: map[string]BfsNode{},
+		queue:    make([]string, 0), // the queue of nodes in bfs
+		nodeMap:  map[string]BfsNode{},
+		queued:   map[string]bool{},
+		pathSeen: map[string]struct{}{},
 	}
 
 	// TODO: add functionality to start with other nodes?
@@ -86,7 +89,7 @@ func SearchDependentsFromStartPackage(ctx context.Context, gqlClient graphql.Cli
 			return nil, nil, err
 		}
 	} else {
-		q.queue = append(q.queue, nodePkg.AllPkgTree.Namespaces[0].Names[0].Id)
+		q.enqueue(nodePkg.AllPkgTree.Namespaces[0].Names[0].Id)
 
 		var versionsList []string
 		versionsList = append(versionsList, nodePkg.AllPkgTree.Namespaces[0].Names[0].Versions[0].Version)
@@ -100,7 +103,7 @@ func SearchDependentsFromStartPackage(ctx context.Context, gqlClient graphql.Cli
 			nodeVersions: versionsList,
 			Parents:      []string{},
 		}
-		q.queue = append(q.queue, startID)
+		q.enqueue(startID)
 	}
 
 	err = q.bfsOfDependents(ctx, gqlClient, stopID, maxDepth)
@@ -108,15 +111,14 @@ func SearchDependentsFromStartPackage(ctx context.Context, gqlClient graphql.Cli
 		return nil, nil, err
 	}
 
-	return q.nodeMap, path, nil
+	return q.nodeMap, q.path, nil
 
 }
 
 // bfsOfDependents performs a breadth-first search on a graph to find dependencies
 func (q *queueValues) bfsOfDependents(ctx context.Context, gqlClient graphql.Client, stopID *string, maxDepth int) error {
 	for len(q.queue) > 0 {
-		q.now = &q.queue[0]
-		q.queue = q.queue[1:]
+		q.now = q.dequeue()
 		q.nowNode = q.nodeMap[*q.now]
 
 		if stopID != nil && *stopID == *q.now {
@@ -124,7 +126,7 @@ func (q *queueValues) bfsOfDependents(ctx context.Context, gqlClient graphql.Cli
 		}
 
 		if q.nowNode.Depth >= maxDepth {
-			break
+			continue
 		}
 
 		// model.Neighbors performs a GraphQL query to get the neighbor nodes of a given node.
@@ -239,22 +241,22 @@ func exploreIsDependencyFromDepPkg(ctx context.Context, gqlClient graphql.Client
 		return nil
 	}
 
-	path = append(path, isDependency.Id)
+	q.addPath(isDependency.Id)
 
 	q.addNodeToQueue(PackageVersion, nil, isDependency.Package.Namespaces[0].Names[0].Versions[0].Id)
 	q.addNodeToQueue(PackageName, []string{isDependency.Package.Namespaces[0].Names[0].Versions[0].Version}, isDependency.Package.Namespaces[0].Names[0].Id)
-	path = append(path, isDependency.Package.Namespaces[0].Id)
+	q.addPath(isDependency.Package.Namespaces[0].Id)
 
 	return nil
 }
 
 func exploreIsOccurrenceFromSubject(ctx context.Context, gqlClient graphql.Client, q *queueValues, isOccurrence model.NeighborsNeighborsIsOccurrence) {
-	path = append(path, isOccurrence.Id)
+	q.addPath(isOccurrence.Id)
 	q.addNodeToQueue(Artifact, nil, isOccurrence.Artifact.Id)
 }
 
 func exploreHasSLSAFromArtifact(ctx context.Context, gqlClient graphql.Client, q *queueValues, hasSLSA model.NeighborsNeighborsHasSLSA) {
-	path = append(path, hasSLSA.Id)
+	q.addPath(hasSLSA.Id)
 	// Check that the subject is not the node inputted itself and being re-added to the queue unnecessarily
 	if *q.now != hasSLSA.Subject.Id {
 		q.addNodeToQueue(Artifact, nil, hasSLSA.Subject.Id)
@@ -262,20 +264,20 @@ func exploreHasSLSAFromArtifact(ctx context.Context, gqlClient graphql.Client, q
 }
 
 func exploreIsOccurrenceFromArtifact(ctx context.Context, gqlClient graphql.Client, q *queueValues, isOccurrence model.NeighborsNeighborsIsOccurrence) {
-	path = append(path, isOccurrence.Id)
+	q.addPath(isOccurrence.Id)
 	switch subject := isOccurrence.Subject.(type) {
 	case *model.AllIsOccurrencesTreeSubjectPackage:
 		q.addNodeToQueue(PackageVersion, nil, subject.Namespaces[0].Names[0].Versions[0].Id)
 		q.addNodeToQueue(PackageName, []string{subject.Namespaces[0].Names[0].Versions[0].Version}, subject.Namespaces[0].Names[0].Id)
-		path = append(path, subject.Namespaces[0].Id)
+		q.addPath(subject.Namespaces[0].Id)
 	case *model.AllIsOccurrencesTreeSubjectSource:
 		q.addNodeToQueue(SourceName, nil, subject.Namespaces[0].Names[0].Id)
 	}
 }
 
 func exploreHasSourceAtFromSource(ctx context.Context, gqlClient graphql.Client, q *queueValues, hasSourceAt model.NeighborsNeighborsHasSourceAt) error {
-	path = append(path, hasSourceAt.Id)
-	path = append(path, hasSourceAt.Package.Namespaces[0].Id)
+	q.addPath(hasSourceAt.Id)
+	q.addPath(hasSourceAt.Package.Namespaces[0].Id)
 	if len(hasSourceAt.Package.Namespaces[0].Names[0].Versions) == 0 {
 		err := q.addNodesToQueueFromPackageName(ctx, gqlClient, hasSourceAt.Package.Type, hasSourceAt.Package.Namespaces[0].Namespace, hasSourceAt.Package.Namespaces[0].Names[0].Name, hasSourceAt.Package.Namespaces[0].Names[0].Id)
 
@@ -291,10 +293,10 @@ func exploreHasSourceAtFromSource(ctx context.Context, gqlClient graphql.Client,
 
 // TODO: Expand to not just deal with packageVersions
 func explorePkgEqual(ctx context.Context, gqlClient graphql.Client, q *queueValues, pkgEqual model.NeighborsNeighborsPkgEqual) {
-	path = append(path, pkgEqual.Id)
+	q.addPath(pkgEqual.Id)
 	for _, pkg := range pkgEqual.Packages {
 		if pkg.Namespaces[0].Names[0].Versions[0].Id != *q.now {
-			path = append(path, pkg.Namespaces[0].Id)
+			q.addPath(pkg.Namespaces[0].Id)
 			q.addNodeToQueue(PackageVersion, nil, pkg.Namespaces[0].Names[0].Versions[0].Id)
 			q.addNodeToQueue(PackageName, []string{pkg.Namespaces[0].Names[0].Versions[0].Version}, pkg.Namespaces[0].Names[0].Id)
 		}
@@ -302,7 +304,7 @@ func explorePkgEqual(ctx context.Context, gqlClient graphql.Client, q *queueValu
 }
 
 func exploreHashEqual(ctx context.Context, gqlClient graphql.Client, q *queueValues, hashEqual model.NeighborsNeighborsHashEqual) {
-	path = append(path, hashEqual.Id)
+	q.addPath(hashEqual.Id)
 	for _, artifact := range hashEqual.Artifacts {
 		if artifact.Id != *q.now {
 			q.addNodeToQueue(Artifact, nil, artifact.Id)
@@ -311,8 +313,8 @@ func exploreHashEqual(ctx context.Context, gqlClient graphql.Client, q *queueVal
 }
 
 func exploreHasSourceAtFromPackage(ctx context.Context, gqlClient graphql.Client, q *queueValues, hasSourceAt model.NeighborsNeighborsHasSourceAt) error {
-	path = append(path, hasSourceAt.Id)
-	path = append(path, hasSourceAt.Source.Namespaces[0].Id)
+	q.addPath(hasSourceAt.Id)
+	q.addPath(hasSourceAt.Source.Namespaces[0].Id)
 	node, seen := q.nodeMap[hasSourceAt.Source.Namespaces[0].Names[0].Id]
 	if !seen {
 		var parents []string
@@ -372,7 +374,7 @@ func exploreHasSourceAtFromPackage(ctx context.Context, gqlClient graphql.Client
 }
 
 func explorePointOfContact(ctx context.Context, gqlClient graphql.Client, q *queueValues, pointOfContact model.NeighborsNeighborsPointOfContact) error {
-	path = append(path, pointOfContact.Id)
+	q.addPath(pointOfContact.Id)
 	node := BfsNode{
 		Parents:          q.nowNode.Parents,
 		Depth:            q.nowNode.Depth,
@@ -443,7 +445,7 @@ func explorePointOfContact(ctx context.Context, gqlClient graphql.Client, q *que
 func (q *queueValues) addNodesToQueueFromPackageName(ctx context.Context, gqlClient graphql.Client, pkgType string, pkgNamespace string, pkgName string, id string) error {
 	if node, seen := q.nodeMap[id]; seen {
 		if !q.nodeMap[id].Expanded {
-			q.queue = append(q.queue, id)
+			q.enqueue(id)
 		}
 
 		nodeParents := node.Parents
@@ -480,7 +482,7 @@ func (q *queueValues) addNodesToQueueFromPackageName(ctx context.Context, gqlCli
 		versionsList = append(versionsList, versionEntry.Version)
 		if versionNode, seen := q.nodeMap[versionEntry.Id]; seen {
 			if !q.nodeMap[versionEntry.Id].Expanded {
-				q.queue = append(q.queue, versionEntry.Id)
+				q.enqueue(versionEntry.Id)
 			}
 
 			versionNodeParents := versionNode.Parents
@@ -512,7 +514,7 @@ func (q *queueValues) addNodesToQueueFromPackageName(ctx context.Context, gqlCli
 				NotInBlastRadius: false,
 			}
 		}
-		q.queue = append(q.queue, versionEntry.Id)
+		q.enqueue(versionEntry.Id)
 	}
 
 	var parents []string
@@ -529,7 +531,7 @@ func (q *queueValues) addNodesToQueueFromPackageName(ctx context.Context, gqlCli
 		PointOfContact: q.nowNode.PointOfContact,
 	}
 
-	q.queue = append(q.queue, id)
+	q.enqueue(id)
 
 	return nil
 }
@@ -569,6 +571,37 @@ func (q *queueValues) addNodeToQueue(nodeType NodeType, versions []string, id st
 	}
 
 	if !node.Expanded && !node.NotInBlastRadius {
-		q.queue = append(q.queue, id)
+		q.enqueue(id)
+	}
+}
+
+func (q *queueValues) enqueue(id string) {
+	if q.queued == nil {
+		q.queued = map[string]bool{}
+	}
+	if q.queued[id] {
+		return
+	}
+	q.queued[id] = true
+	q.queue = append(q.queue, id)
+}
+
+func (q *queueValues) dequeue() *string {
+	id := q.queue[0]
+	q.queue = q.queue[1:]
+	delete(q.queued, id)
+	return &id
+}
+
+func (q *queueValues) addPath(ids ...string) {
+	if q.pathSeen == nil {
+		q.pathSeen = map[string]struct{}{}
+	}
+	for _, id := range ids {
+		if _, seen := q.pathSeen[id]; seen {
+			continue
+		}
+		q.pathSeen[id] = struct{}{}
+		q.path = append(q.path, id)
 	}
 }

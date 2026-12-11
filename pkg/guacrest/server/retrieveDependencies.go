@@ -92,11 +92,11 @@ func newByName(gqlClient graphql.Client) byName {
 //********* The graph traversal *********/
 
 // getReachableNodes walks the graph from start, returning every node reached
-// keyed by ID, plus a dequeue-order lower bound on the set equivalent to start.
+// keyed by ID, plus the transitive set of nodes equivalent to start.
 func getReachableNodes(
 	ctx context.Context,
 	start node,
-	edges edgeGen) (map[string]node, map[node]any, error) {
+	edges edgeGen) (map[string]node, map[string]struct{}, error) {
 
 	// As the queue in this function is essentially a list of IO actions, this
 	// function could be optimized by running through the queue and executing
@@ -104,39 +104,68 @@ func getReachableNodes(
 
 	queue := []node{start}
 	visited := map[string]node{}
-
-	// maintain the set of nodes are equivalent to the start node, including the start node
-	nodesEquivalentToStart := map[node]any{start: struct{}{}}
+	enqueued := map[string]struct{}{start.GetId(): {}}
+	equivalenceEdges := map[string][]string{}
 
 	for len(queue) > 0 {
 		currentNode := queue[0]
 		queue = queue[1:]
 
-		if _, ok := visited[currentNode.GetId()]; ok {
+		currentID := currentNode.GetId()
+		if _, ok := visited[currentID]; ok {
 			continue
 		}
-		visited[currentNode.GetId()] = currentNode
+		visited[currentID] = currentNode
 
 		// Get direct dependencies
-		adjacent, err := edges.getDirectDependencies(ctx, currentNode)
+		direct, err := edges.getDirectDependencies(ctx, currentNode)
 		if err != nil {
 			return nil, nil, err
 		}
-		queue = append(queue, adjacent...)
+		queue = append(queue, enqueueUnseen(direct, enqueued)...)
 
-		adjacent, err = edges.getEquivalentNodes(ctx, currentNode)
+		equivalent, err := edges.getEquivalentNodes(ctx, currentNode)
 		if err != nil {
 			return nil, nil, err
 		}
-		queue = append(queue, adjacent...)
+		queue = append(queue, enqueueUnseen(equivalent, enqueued)...)
+		for _, equivalentNode := range equivalent {
+			equivalenceEdges[currentID] = append(equivalenceEdges[currentID], equivalentNode.GetId())
+		}
+	}
 
-		if _, ok := nodesEquivalentToStart[currentNode]; ok {
-			for _, equivalentNode := range adjacent {
-				nodesEquivalentToStart[equivalentNode] = struct{}{}
+	// Compute equivalence transitively after the walk. IDs are stable graph
+	// identities; the client allocates a new Go value for every response.
+	nodesEquivalentToStart := map[string]struct{}{start.GetId(): {}}
+	equivalenceQueue := []string{start.GetId()}
+	for len(equivalenceQueue) > 0 {
+		id := equivalenceQueue[0]
+		equivalenceQueue = equivalenceQueue[1:]
+		for _, equivalentID := range equivalenceEdges[id] {
+			if _, seen := nodesEquivalentToStart[equivalentID]; seen {
+				continue
 			}
+			nodesEquivalentToStart[equivalentID] = struct{}{}
+			equivalenceQueue = append(equivalenceQueue, equivalentID)
 		}
 	}
 	return visited, nodesEquivalentToStart, nil
+}
+
+// enqueueUnseen appends nodes whose IDs have not been queued yet and records
+// them in seen. Checking at enqueue time prevents high-fanout graphs from
+// filling the queue with duplicate work.
+func enqueueUnseen(nodes []node, seen map[string]struct{}) []node {
+	dst := make([]node, 0, len(nodes))
+	for _, n := range nodes {
+		id := n.GetId()
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		dst = append(dst, n)
+	}
+	return dst
 }
 
 func getTransitiveDependencies(
@@ -150,8 +179,8 @@ func getTransitiveDependencies(
 	}
 
 	// Nodes equivalent to the start node are not dependencies
-	for node := range nodesEquivalentToStart {
-		delete(visited, node.GetId())
+	for id := range nodesEquivalentToStart {
+		delete(visited, id)
 	}
 	return slices.Collect(maps.Values(visited)), nil
 }
@@ -352,17 +381,42 @@ func mapPkgNodesToPurls(ctx context.Context, gqlClient graphql.Client,
 		logger.Warnf("GQL query \"nodes\" did not return the expected number of results")
 	}
 
-	// map the package tries to a map of "pkg id : purl"
-	purlMap := make(map[string]string)
+	entries := make([]packageIDPurl, 0, len(pkgIds))
 	for _, gqlNode := range gqlNodes.GetNodes() {
 		if v, ok := gqlNode.(*gql.NodesNodesPackage); ok {
-			purl := assembler_helpers.AllPkgTreeToPurl(&v.AllPkgTree)
-			purlMap[v.AllPkgTree.Namespaces[0].Names[0].Versions[0].Id] = purl
+			entries = append(entries, packageIDPurl{
+				id:   v.AllPkgTree.Namespaces[0].Names[0].Versions[0].Id,
+				purl: assembler_helpers.AllPkgTreeToPurl(&v.AllPkgTree),
+			})
 		} else {
 			logger.Warnf("Nodes query returned an unexpected type: %T", *gqlNode.GetTypename())
 		}
 	}
-	return purlMap, nil
+	return packagePurlRepresentatives(entries), nil
+}
+
+type packageIDPurl struct {
+	id   string
+	purl string
+}
+
+// packagePurlRepresentatives keeps one deterministic ID per logical package.
+// A dependency can be represented by multiple graph nodes; collapsing by purl
+// prevents the same dependency from being counted several times in a blast
+// radius.
+func packagePurlRepresentatives(entries []packageIDPurl) map[string]string {
+	representativeID := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if id, seen := representativeID[entry.purl]; !seen || entry.id < id {
+			representativeID[entry.purl] = entry.id
+		}
+	}
+
+	representatives := make(map[string]string, len(representativeID))
+	for purl, id := range representativeID {
+		representatives[id] = purl
+	}
+	return representatives
 }
 
 // GetDepsForPackage gets all direct and transitive dependencies for a given purl
@@ -371,17 +425,9 @@ func GetDepsForPackage(
 	gqlClient graphql.Client,
 	purl string,
 ) (map[string]string, error) {
-	// Find the start node
-	pkg, err := helpers.FindPackageWithPurl(ctx, gqlClient, purl)
+	deps, err := dependenciesForPackage(ctx, gqlClient, purl)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find package with purl: %w", err)
-	}
-
-	edgeGenerator := newByName(gqlClient)
-	// Perform traversal
-	deps, err := getTransitiveDependencies(ctx, &pkg, edgeGenerator)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get dependencies: %w", err)
+		return nil, err
 	}
 
 	// Map nodes to PURLs
@@ -391,6 +437,21 @@ func GetDepsForPackage(
 	}
 
 	return purls, nil
+}
+
+func dependenciesForPackage(ctx context.Context, gqlClient graphql.Client, purl string) ([]node, error) {
+	// Find the start node
+	pkg, err := helpers.FindPackageWithPurl(ctx, gqlClient, purl)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find package with purl: %w", err)
+	}
+
+	// Perform traversal
+	deps, err := getTransitiveDependencies(ctx, &pkg, newByName(gqlClient))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get dependencies: %w", err)
+	}
+	return deps, nil
 }
 
 // GetDepsForArtifact gets all direct and transitive dependencies for a digest

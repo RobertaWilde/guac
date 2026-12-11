@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid80397",
+  "B": "/home/dev/feedback/uid80397",
+  "sha": "21e327d96a3bb434d98cd3314bd608e08c483a00",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "guacsec",
+    "repo": "guac",
+    "sha": "21e327d96a3bb434d98cd3314bd608e08c483a00"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "guac",
+    "cloneUrl": "https://github.com/RobertaWilde/guac.git"
+  },
+  "at": "2026-12-11T00:36:43.874Z"
+}

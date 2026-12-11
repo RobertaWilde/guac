@@ -54,18 +54,18 @@ func GetVulnsForPackage(ctx context.Context, gqlClient graphql.Client, purl stri
 	}
 	pkgIDs := []string{pkg.Id}
 	if includeDependencies {
-		deps, err := GetDepsForPackage(ctx, gqlClient, purl)
+		deps, err := dependenciesForPackage(ctx, gqlClient, purl)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get dependencies: %w", err)
 		}
-		for depID := range deps {
+		for _, depID := range pkgVersionIDs(ctx, slices.Values(deps)) {
 			if depID == pkg.Id {
 				continue
 			}
 			pkgIDs = append(pkgIDs, depID)
 		}
-		// deps is a map, so sort the dependency IDs to keep the response order
-		// stable across identical requests; the purl's own vulns stay first.
+		// Sort the dependency IDs to keep the response order stable across
+		// identical requests; the purl's own vulns stay first.
 		slices.Sort(pkgIDs[1:])
 	}
 	return vulnsForPackageIDs(ctx, gqlClient, pkgIDs)
